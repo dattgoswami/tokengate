@@ -1,0 +1,36 @@
+[package]
+name = "tokengate"
+version = "0.1.0"
+edition = "2021"
+description = "API usage metering and billing server"
+readme = "README.md"
+
+[dependencies]
+tokio            = { version = "1.36",  features = ["full"] }
+axum             = { version = "0.7",   features = ["macros"] }
+tower            = { version = "0.4",   features = ["timeout", "limit"] }
+tower-http       = { version = "0.5",   features = ["cors", "trace", "timeout"] }
+rayon            = "1.10"
+dashmap          = { version = "6.1",   features = ["rayon"] }
+rust_decimal     = { version = "1.35",  features = ["serde"] }
+rust_decimal_macros = "1.35"
+serde            = { version = "1",     features = ["derive"] }
+serde_json       = "1"
+thiserror        = "1"
+anyhow           = "1"
+uuid             = { version = "1",     features = ["v4", "serde"] }
+chrono           = { version = "0.4",   features = ["serde"] }
+config           = "0.14"
+tracing          = "0.1"
+tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
+
+[dev-dependencies]
+axum-test        = "15"
+tokio            = { version = "1.36",  features = ["full", "test-util"] }
+pretty_assertions = "1"
+
+[profile.release]
+opt-level      = 3
+lto            = "thin"
+codegen-units  = 1
+strip          = "symbols"

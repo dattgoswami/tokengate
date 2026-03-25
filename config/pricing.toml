@@ -1,0 +1,19 @@
+port = 3000
+queue_capacity = 4096
+rate_limit_rps = 1000
+
+[pricing.models.claude-3-opus]
+cost_per_input_token  = "0.000015"
+cost_per_output_token = "0.000075"
+
+[pricing.models.claude-3-sonnet]
+cost_per_input_token  = "0.000003"
+cost_per_output_token = "0.000015"
+
+[pricing.models.claude-3-haiku]
+cost_per_input_token  = "0.00000025"
+cost_per_output_token = "0.00000125"
+
+[pricing.models.gpt-4-turbo]
+cost_per_input_token  = "0.00001"
+cost_per_output_token = "0.00003"
