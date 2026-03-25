@@ -2,7 +2,15 @@
 
 API usage metering and billing server for LLM inference workloads. Tracks token consumption per API key, enforces rate limits, and computes invoices in parallel across all accounts.
 
+It sits beside your application and answers the operational questions model providers do not answer for you directly: which customer, team, or job consumed tokens, how much usage should be attributed to each API key, and what should be billed or charged back at the end of a period. Your app still calls Anthropic or OpenAI directly; tokengate tracks usage events afterward, enforces ingestion limits, and computes invoices in parallel across all accounts.
+
+The project is designed to demonstrate production-style backend patterns for AI infrastructure. It combines async ingestion, bounded queues, lock-free rate limiting, exact decimal arithmetic for money, and parallel billing computation in a small service with clear extension points.
 ---
+## Why this project matters
+
+As soon as an LLM-powered product moves beyond a prototype, usage tracking becomes a business problem as much as an engineering problem. Teams need to know who is consuming tokens, how to allocate costs across customers or internal orgs, how to prevent runaway usage, and how to turn raw usage data into exact invoices or chargeback reports.
+
+tokengate focuses on that layer directly. It does not try to be a model gateway or payment processor. Instead, it acts as the internal accounting system for AI usage: event ingestion, per-key metering, rate control, reporting, and billing. That makes it a practical foundation for SaaS billing, internal AI platform cost allocation, agent profitability analysis, and budget enforcement in automated workflows.
 
 ## What tokengate is
 
