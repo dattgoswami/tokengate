@@ -15,22 +15,7 @@ pub struct BillingRunRequest {
     pub billing_period: String, // "2024-01"
 }
 
-// ── The spawn_blocking Bridge ─────────────────────────────────────────────────
-//
-// RULE: Rayon par_iter() MUST run inside spawn_blocking.
-//
-// Thread pool separation:
-//   Tokio async pool (N threads = CPU count):
-//     - handles HTTP I/O: await run_billing() → suspended during billing
-//     - continues processing events + usage queries while billing runs
-//   Tokio blocking pool (up to 512 threads, elastic):
-//     - spawn_blocking closure runs here
-//     - calls engine::run() which fans out via Rayon
-//   Rayon pool (M threads = CPU count, work-stealing):
-//     - compute_invoice() per account, embarrassingly parallel
-//
-// Without spawn_blocking: par_iter() blocks Tokio worker threads.
-// Under load, all workers get blocked → event loop stalls → service hangs.
+// Rayon must run in spawn_blocking to avoid blocking Tokio worker threads.
 
 #[instrument(skip(state))]
 pub async fn run_billing(

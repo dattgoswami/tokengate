@@ -5,18 +5,11 @@ use tokio::time;
 
 // ── Token Bucket ──────────────────────────────────────────────────────────────
 //
-// Lock-free rate limiter using AtomicU64 and a CAS retry loop.
-//
-// Algorithm (from SDI rate limiting chapter):
+// Lock-free token bucket: AtomicU64 CAS loop avoids mutex contention on the hot path.
 //   - Bucket starts with `capacity` tokens
 //   - Each request batch consumes `cost` tokens via try_consume()
 //   - A background task calls refill() once per second to restore tokens
 //   - When tokens < cost, the request is rejected (429)
-//
-// Why AtomicU64 over Mutex<u64>:
-//   - Hot path: try_consume is called on every POST /v1/events
-//   - AtomicU64 CAS is lock-free — no thread is ever suspended waiting for a lock
-//   - Under high concurrency, a Mutex serializes all threads; CAS retries are rare
 
 pub struct TokenBucket {
     tokens: AtomicU64,
@@ -33,11 +26,7 @@ impl TokenBucket {
         }
     }
 
-    /// Attempt to consume `count` tokens atomically.
-    ///
-    /// Uses `compare_exchange_weak` (CAS): reads current value, computes new value,
-    /// swaps atomically only if current hasn't changed. On spurious failure (ARM),
-    /// retries — this is correct in a retry loop.
+    /// Attempt to consume `count` tokens atomically via CAS retry loop.
     pub fn try_consume(&self, count: u64) -> bool {
         let mut current = self.tokens.load(Ordering::Relaxed);
         loop {

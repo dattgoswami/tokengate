@@ -14,14 +14,7 @@ use crate::store::UsageStore;
 
 // ── run ───────────────────────────────────────────────────────────────────────
 //
-// MUST be called inside tokio::task::spawn_blocking.
-// par_iter() on a DashMap blocks threads (Rayon's thread pool, not Tokio's).
-// Calling par_iter() directly from an async fn blocks the Tokio worker thread
-// pool — a latent deadlock under load that only surfaces in production.
-//
-// The par_iter() requires `dashmap = { features = ["rayon"] }` in Cargo.toml.
-// Without the feature flag: `error[E0599]: no method named 'par_iter' found`.
-// The compiler does NOT mention the missing feature flag in the error.
+// Must be called inside spawn_blocking — par_iter() uses Rayon's thread pool, not Tokio's.
 
 #[instrument(skip(store, pricing), fields(account_count = store.len()))]
 pub fn run(
@@ -67,11 +60,7 @@ pub fn run(
 
 // ── total_revenue ─────────────────────────────────────────────────────────────
 //
-// Parallel reduce over invoices.
-// reduce(identity_fn, combining_fn):
-//   - identity_fn called once per Rayon thread to init that thread's accumulator
-//   - combining_fn merges partial results from different threads
-// Decimal::ZERO is the correct additive identity: x + ZERO == x.
+// Parallel reduce over invoices: Decimal::ZERO is the additive identity.
 
 pub fn total_revenue(invoices: &[Invoice]) -> Decimal {
     invoices

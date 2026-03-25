@@ -35,9 +35,7 @@ impl UsageStore {
 
     /// Apply one event to the accumulator.
     ///
-    /// ⚡ Gotcha: `entry()` holds a shard write lock for the duration of the Entry guard.
-    /// NEVER `.await` while an Entry guard is alive — it blocks the shard for other tasks.
-    /// This method is sync-only for exactly that reason.
+    /// Sync-only: holds a shard write lock for the Entry guard lifetime.
     pub fn apply_event(&self, event: &UsageEvent) {
         self.usage
             .entry(event.api_key_id)
