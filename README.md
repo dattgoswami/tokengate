@@ -2,7 +2,21 @@
 
 API usage metering and billing server for LLM inference workloads. Tracks token consumption per API key, enforces rate limits, and computes invoices in parallel across all accounts.
 
-tokengate is the **billing layer** that sits alongside your application — it does not proxy inference requests. Your application calls the LLM directly, then reports token usage to tokengate. At billing time, tokengate computes exact-arithmetic invoices for every registered key.
+---
+
+## What tokengate is
+
+tokengate is the **metering and billing layer** that sits between your application and whatever LLM API you are calling. You keep paying Anthropic or OpenAI directly — tokengate is the internal system that answers: *who in your org used what, and what do we charge them for it?*
+
+It does not proxy requests or intercept traffic. Your application calls the LLM directly, then reports token usage to tokengate after each inference call. At billing time, tokengate computes exact-arithmetic invoices for every registered key.
+
+```
+Your app  ──→  LLM API (Anthropic / OpenAI)     ← you pay them directly
+    │
+    └──→  POST /v1/events  ──→  tokengate        ← tracks who used what
+                                     │
+                                     └──→  POST /v1/billing/run  ──→  Vec<Invoice>
+```
 
 ---
 
@@ -10,12 +24,14 @@ tokengate is the **billing layer** that sits alongside your application — it d
 
 - [Use cases](#use-cases)
 - [Architecture](#architecture)
-- [Getting started](#getting-started)
+- [Core functionalities](#core-functionalities)
+- [Quick start](#quick-start)
 - [Configuration](#configuration)
 - [API reference](#api-reference)
 - [Error reference](#error-reference)
 - [Data model](#data-model)
 - [Capabilities and limitations](#capabilities-and-limitations)
+- [The key architectural insight](#the-key-architectural-insight)
 - [Design decisions](#design-decisions)
 - [Testing](#testing)
 - [Extending](#extending)
@@ -24,13 +40,30 @@ tokengate is the **billing layer** that sits alongside your application — it d
 
 ## Use cases
 
-**Multi-tenant SaaS on LLMs** — Issue one API key per customer. Your application reports usage after each inference call. Run billing at month end to produce a `Vec<Invoice>` ready to feed into Stripe or any payment processor.
+### 1. SaaS product with per-customer billing
 
-**Internal team cost allocation** — Issue one key per team or cost centre. Use `GET /v1/reports/summary` to see top consumers by token volume and `POST /v1/billing/run` to generate internal chargeback reports.
+You build a product — a code assistant, doc summarizer, or customer support bot — on top of Claude or GPT-4. Every customer gets an API key via `POST /v1/keys`. Their app sends usage events after each inference call. At month end, `POST /v1/billing/run` produces one invoice per customer, ready to feed into Stripe or any payment processor.
 
-**AI agent job attribution** — Each agent job carries a dedicated key. Query `GET /v1/usage/:key_id` after the job completes to get the exact token cost for that run — useful for per-job profitability analysis.
+```
+Customer A's app  →  POST /v1/events (1M input + 500K output tokens)  →  Invoice: $10.50
+Customer B's app  →  POST /v1/events (200K input + 100K output tokens) →  Invoice:  $2.10
+```
 
-**Developer API with quota enforcement** — Issue keys to external developers. The global rate limiter enforces a ceiling on ingestion throughput. Keys that exceed the limit receive `429 Too Many Requests` rather than silently overloading the accumulator.
+### 2. Internal cost allocation across teams
+
+A company runs a shared AI platform. Engineering, Data Science, and Product each get their own key. `GET /v1/reports/summary` shows the top consumers by token volume. Finance runs `POST /v1/billing/run` each month to produce a chargeback report — no payment processor involved, just internal showback with exact figures.
+
+### 3. Agent orchestration cost tracking
+
+An AI agent system (e.g. a `ferrum-relay`-style task router) spins up sub-agents that each make LLM calls. Each sub-agent carries a `Bearer sk-tg-...` key tied to the parent job. After the job completes, query `GET /v1/usage/:key_id` to know the exact token cost of that specific job — useful for per-job profitability analysis and routing decisions.
+
+### 4. Developer API as a product
+
+You expose an API to external developers. They get issued `sk-tg-` keys. tokengate enforces `rate_limit_rps = 1000` globally — when the token bucket is empty, `POST /v1/events` returns `429` instead of silently queuing work. At billing time, `POST /v1/billing/run` computes invoices for every developer key in a single parallel pass.
+
+### 5. Budget enforcement in CI/CD pipelines
+
+Before merging, a CI job runs an LLM-powered test suite. Each run gets a dedicated key. After the run completes, the pipeline calls `GET /v1/usage/:key_id` and fails if token consumption exceeds a configured threshold — catching runaway prompt loops before they reach production and rack up charges.
 
 ---
 
@@ -74,9 +107,27 @@ Rayon's `par_iter()` is CPU-blocking. Calling it directly from an `async fn` wou
 
 ---
 
-## Getting started
+## Core functionalities
+
+| Functionality | How it works in the code |
+|---|---|
+| **API key issuance** | `POST /v1/keys` → `ApiKey::new(owner_id)` generates `sk-tg-<uuid>`. Stored in two `DashMap`s: primary `Uuid → ApiKey` for lookups by ID, secondary `key_string → Uuid` for O(1) auth header resolution. |
+| **Bearer token auth** | Tower middleware in `routes/mod.rs` extracts the `Authorization: Bearer` header, calls `key_store.authenticate()`, and injects the resolved `ApiKey` into request extensions. The handler never sees an unauthenticated request. |
+| **Usage event ingestion** | `POST /v1/events` accepts batches up to 1000 events. The rate limiter (lock-free `AtomicU64` CAS token bucket) is checked first. Events are sent into a bounded `mpsc::channel(queue_capacity)`. The caller receives `{"accepted": N}` as soon as events are enqueued — accumulation is async. |
+| **Async accumulation** | A single background `UsageAccumulator` task drains the channel and calls `store.apply_event()`, which uses `DashMap::entry()` to upsert a `UsageBucket` per key. The background task never blocks HTTP handlers. |
+| **Point usage query** | `GET /v1/usage/:key_id` acquires a read lock on one DashMap shard, clones the `UsageBucket`, and returns immediately. No contention with other shards. |
+| **Parallel billing** | `POST /v1/billing/run` → `spawn_blocking` → `rayon::par_iter()` over all `UsageBucket`s → `compute_invoice()` per key → `Vec<Invoice>`. Each invoice line item uses exact `Decimal` arithmetic — never `f64`. |
+| **Revenue summary** | `GET /v1/reports/summary` → parallel reduce for aggregate token totals + `par_sort_unstable_by` for top-10 consumers by volume. Also runs inside `spawn_blocking`. |
+| **Exact money math** | `rust_decimal` is used for all cost fields. `cost_per_input_token * Decimal::from(input_tokens)` is exact. All cost values serialize as JSON strings (`"10.500000"`, not `10.5`) to prevent IEEE 754 precision loss on the client. |
+| **Backpressure** | The bounded `mpsc` channel is the backpressure valve. When the accumulator falls behind, the channel fills and `POST /v1/events` suspends rather than consuming unbounded memory. On a 30-second timeout it returns `503`. |
+| **Rate limiting** | A global `TokenBucket` (single `AtomicU64`, CAS retry loop) deducts one token per event in the batch. Refilled at `rate_limit_rps` tokens/second by a background task. No mutex on the hot path. |
+
+---
+
+## Quick start
 
 ### Prerequisites
+
 
 - Rust 1.76+ (`rustup update stable`)
 - Docker (optional)
@@ -502,23 +553,64 @@ LineItem
 - Issues API keys and authenticates Bearer tokens on every protected route
 - Accepts batched usage events and accumulates them asynchronously without blocking the HTTP layer
 - Enforces a global ingestion rate limit with a lock-free token bucket
-- Provides backpressure via a bounded channel — the system sheds load gracefully rather than consuming unbounded memory
+- Provides backpressure via a bounded channel — sheds load gracefully rather than consuming unbounded memory
 - Computes per-account invoices in parallel using exact decimal arithmetic
 - Produces aggregate usage summaries with ranked consumer lists
 
-### Known limitations
+### Known gaps
 
-**In-memory state only.** All usage data, API keys, and accumulated buckets are held in process memory. A process restart wipes all state. For production use, the `UsageStore` and `ApiKeyStore` need a durable backend (Postgres, Redis, etc.).
+These are deliberate scope decisions, not oversights. Each has a clear path to production-readiness.
 
-**Single model per key.** `UsageBucket` stores one model name — the last model seen. A key that reports events for both `claude-3-opus` and `gpt-4-turbo` will only produce a single invoice line item at the per-token price of whichever model was seen last. To support mixed-model usage, the bucket structure needs to become `HashMap<model, (input_tokens, output_tokens)>`.
+| Gap | Why it matters | Path to fixing |
+|---|---|---|
+| **In-memory state only** | A process restart wipes all API keys, usage buckets, and accumulated data. | Add a durable backend (Postgres, Redis). The stores are injected via `AppState` — swap the `DashMap` impl behind an `Arc<dyn UsageStore>` trait. |
+| **Single model per key** | `UsageBucket` stores one `model` field — last-seen wins. A key that uses both `claude-3-opus` and `gpt-4-turbo` collapses into one model's pricing at billing time. | Change `UsageBucket` to `HashMap<String, (u64, u64)>` — one `(input, output)` accumulator per model name. |
+| **Global rate limit only** | One token bucket for all traffic. You cannot give key A 100 RPS and key B 10 RPS. | Store a `DashMap<ApiKeyId, Arc<TokenBucket>>` in `ApiKeyStore` and look up the per-key bucket in the auth middleware. |
+| **No event deduplication** | `request_id` is captured on each `UsageEvent` but never checked. Retry logic in the caller will double-count tokens. | Add a `HashSet<Uuid>` (or Redis `SETNX`) on `request_id` before accumulation. |
+| **No billing period snapshots** | `billing_period` is a free-form label. Running billing twice produces identical invoice sets from the same live state — not two delta invoices. | Store period-end snapshots or keep raw events in an append-only log and aggregate per period on read. |
+| **No key revocation endpoint** | `is_active` exists on `ApiKey` and is checked during auth, but there is no `PATCH /v1/keys/:id` endpoint to deactivate or rotate a key via HTTP. | Add a key management endpoint — the `is_active` field and `authenticate()` check are already wired. |
+| **No metrics export** | Unknown models are silently skipped by `filter_map` in the billing engine. No Prometheus, StatsD, or CloudWatch metrics are emitted for queue depth, billing duration, or skipped models. | Add the `metrics` crate. Instrument `ingest_batch` (queue depth), `engine::run` (duration, skipped count), and `try_consume` (rate limit hits). |
+| **No multi-tenancy isolation** | All keys share a single `DashMap`. `POST /v1/billing/run` iterates over every key in the store regardless of ownership. | Add an `org_id` field to `ApiKey` and filter the billing iteration by org. |
 
-**Global rate limit only.** The token bucket is shared across all keys. There is no per-key quota or tiered rate limiting.
+### What tokengate is not
 
-**No event deduplication.** `request_id` is captured on each event but never checked for duplicates. Retry logic in the caller will double-count tokens.
+- **Not a payment processor** — it computes what is owed; it does not charge a card or integrate with Stripe directly.
+- **Not a proxy** — it does not intercept LLM requests. Your application must explicitly report usage via `POST /v1/events` after each call.
+- **Not streaming-aware** — token counts for streamed responses must be tallied client-side before reporting.
+- **Not a distributed system** — no replication, no consensus, no shared state across multiple instances.
 
-**Billing runs against current state, not a period snapshot.** `billing_period` is a label only. Running billing twice in the same period produces two identical invoice sets from the same accumulated state, not two delta invoices.
+---
 
-**No key management operations.** There is no endpoint to deactivate, rotate, or delete a key. The `is_active` field exists in the domain model and is checked during authentication, but no HTTP interface exposes it.
+## The key architectural insight
+
+The design decision worth understanding is the **three-pool separation**:
+
+```
+HTTP I/O  (Tokio async pool — N threads, work-stealing)
+    │
+    │  spawn_blocking()          ← bridge: async → blocking
+    ▼
+Blocking pool  (Tokio — up to 512 threads, elastic)
+    │
+    │  rayon::par_iter()         ← fan-out: one thread per DashMap shard
+    ▼
+Rayon compute pool  (M threads, work-stealing)
+    compute_invoice() per account, embarrassingly parallel
+```
+
+Rayon's `par_iter()` is synchronous and CPU-blocking. If called directly inside an `async fn`, it occupies a Tokio worker thread for the entire duration of the billing run. Under load — when all worker threads are blocked on billing — the Tokio event loop stalls and the service stops processing new HTTP requests. This is a latent deadlock that only appears at production traffic levels.
+
+tokengate solves this **structurally**. `engine::run()` is a plain synchronous function. It cannot be called from `async` code without going through `spawn_blocking` first — the type system enforces it. The billing handler in `routes/billing.rs` is the only call site, and it always goes through the bridge:
+
+```rust
+let invoices = tokio::task::spawn_blocking(move || {
+    // On a blocking thread now — Rayon is safe to call.
+    engine::run(&store, &pricing, &period)
+})
+.await?;
+```
+
+The result is that a full billing run across thousands of accounts does not affect HTTP latency for concurrent event ingestion or usage queries — the three pools are completely independent.
 
 ---
 
